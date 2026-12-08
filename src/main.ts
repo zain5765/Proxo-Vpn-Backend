@@ -3,7 +3,8 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  // rawBody: Stripe webhooks need the exact bytes to check the signature.
+  const app = await NestFactory.create(AppModule, { rawBody: true });
 
   const originsRaw = process.env.CORS_ORIGINS ?? 'http://localhost:3000';
   const origin =

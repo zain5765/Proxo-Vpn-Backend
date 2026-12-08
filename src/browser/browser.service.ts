@@ -8,6 +8,7 @@ import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { createHash, randomBytes } from 'crypto';
 import { Model } from 'mongoose';
+import { canUseServer } from '../billing/server-access';
 import { NodeAgentClient } from '../nodes/node-agent.client';
 import { ServersService } from '../servers/servers.service';
 import { TelemetryService } from '../telemetry/telemetry.service';
@@ -57,13 +58,29 @@ export class BrowserService {
     if (server.premiumOnly && user.plan !== 'premium') {
       throw new ForbiddenException('Premium required for this server');
     }
+    // Paid server (price > 0): needs Premium or a bought pass — same rule as the apps.
+    if (!canUseServer(user, server)) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        code: 'SERVER_PURCHASE_REQUIRED',
+        message: 'Purchase required for this server',
+        serverId: server.id as string,
+        productId: server.productId ?? null,
+        price: server.price ?? null,
+        currency: server.currency ?? 'USD',
+      });
+    }
 
     await this.enforceDeviceLimit(user, dto.deviceId);
 
     const sessionMinutesLimit = user.plan === 'premium' ? null : 30;
     const ttlSeconds =
       sessionMinutesLimit == null ? null : sessionMinutesLimit * 60;
-    const username = this.socksUsername(user.id as string, dto.deviceId, dto.serverId);
+    const username = this.socksUsername(
+      user.id as string,
+      dto.deviceId,
+      dto.serverId,
+    );
     const password = randomBytes(18).toString('base64url');
 
     const agentBaseUrl = this.agentUrl(server);

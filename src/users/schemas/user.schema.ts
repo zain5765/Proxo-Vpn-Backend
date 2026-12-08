@@ -14,7 +14,7 @@ export class ServerPass {
   expiresAt!: Date | null;
 
   @Prop({ default: 'revenuecat' })
-  source!: 'revenuecat' | 'admin' | 'dev';
+  source!: 'revenuecat' | 'stripe' | 'admin' | 'dev';
 
   @Prop({ type: Date, default: () => new Date() })
   grantedAt!: Date;

@@ -39,7 +39,10 @@ export class BillingService {
   async grantServerPass(
     userId: string,
     productId: string,
-    opts: { source: 'revenuecat' | 'admin' | 'dev'; expiresAt?: Date | null },
+    opts: {
+      source: 'revenuecat' | 'stripe' | 'admin' | 'dev';
+      expiresAt?: Date | null;
+    },
   ) {
     const user = await this.users.findById(userId).exec();
     if (!user) {
