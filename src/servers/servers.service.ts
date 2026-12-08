@@ -132,6 +132,11 @@ export class ServersService implements OnModuleInit {
     region: string;
     loadPercent: number;
     premiumOnly: boolean;
+    price?: number | null;
+    currency?: string;
+    productId?: string | null;
+    adSupported?: boolean;
+    adUnlockMinutes?: number;
     tags: string[];
     status: 'online' | 'degraded' | 'offline';
   }) {
@@ -143,6 +148,12 @@ export class ServersService implements OnModuleInit {
       region: s.region,
       loadPercent: s.loadPercent,
       premiumOnly: s.premiumOnly,
+      // Defaults keep older DB rows (saved before these fields) consistent.
+      price: s.price ?? null,
+      currency: s.currency ?? 'USD',
+      productId: s.productId ?? null,
+      adSupported: s.adSupported ?? false,
+      adUnlockMinutes: s.adUnlockMinutes ?? 60,
       tags: s.tags,
       status: s.status,
     };
