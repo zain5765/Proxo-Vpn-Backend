@@ -12,6 +12,10 @@ export class TelemetryEvent {
   @Prop()
   region?: string;
 
+  /** Server (node) the attempt was for — used for per-server admin stats. */
+  @Prop({ index: true })
+  serverId?: string;
+
   @Prop()
   durationMs?: number;
 

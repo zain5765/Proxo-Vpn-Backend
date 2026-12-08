@@ -1,14 +1,105 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
+import { Server, ServerDocument } from '../servers/schemas/server.schema';
 import { User, UserDocument } from '../users/schemas/user.schema';
 import { isPremiumProduct, PLANS } from './plans';
+import {
+  activePasses,
+  isPaidServer,
+  normalizeProductId,
+} from './server-access';
 
 @Injectable()
 export class BillingService {
   constructor(
     @InjectModel(User.name) private readonly users: Model<UserDocument>,
+    @InjectModel(Server.name) private readonly servers: Model<ServerDocument>,
   ) {}
+
+  /** The paid server sold under this store product id, if any. */
+  private async findServerByProduct(productId: string) {
+    if (!productId) return null;
+    const want = normalizeProductId(productId);
+    const priced = await this.servers
+      .find({ productId: { $ne: null }, price: { $gt: 0 } })
+      .exec();
+    return (
+      priced.find(
+        (s) => !!s.productId && normalizeProductId(s.productId) === want,
+      ) ?? null
+    );
+  }
+
+  /** Unlock one paid server for a user (replaces an older pass for the same product). */
+  async grantServerPass(
+    userId: string,
+    productId: string,
+    opts: { source: 'revenuecat' | 'admin' | 'dev'; expiresAt?: Date | null },
+  ) {
+    const user = await this.users.findById(userId).exec();
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+    const id = normalizeProductId(productId);
+    user.serverPasses = (user.serverPasses ?? []).filter(
+      (p) => normalizeProductId(p.productId) !== id,
+    );
+    user.serverPasses.push({
+      productId: id,
+      expiresAt: opts.expiresAt ?? null,
+      source: opts.source,
+      grantedAt: new Date(),
+    });
+    await user.save();
+    return this.toEntitlement(user);
+  }
+
+  async revokeServerPass(userId: string, productId: string) {
+    const user = await this.users.findById(userId).exec();
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+    const id = normalizeProductId(productId);
+    user.serverPasses = (user.serverPasses ?? []).filter(
+      (p) => normalizeProductId(p.productId) !== id,
+    );
+    await user.save();
+    return this.toEntitlement(user);
+  }
+
+  /** Admin helper: unlock a paid server by its server id (for testing without a store purchase). */
+  async adminGrantServer(userId: string, serverId: string, days?: number) {
+    const server = await this.servers.findById(serverId).exec();
+    if (!server) {
+      throw new NotFoundException('Server not found');
+    }
+    if (!isPaidServer(server) || !server.productId) {
+      throw new BadRequestException(
+        'This server has no price and product ID — it is already free',
+      );
+    }
+    let expiresAt: Date | null = null;
+    if (days && days > 0) {
+      expiresAt = new Date(Date.now() + days * 86_400_000);
+    }
+    return this.grantServerPass(userId, server.productId, {
+      source: 'admin',
+      expiresAt,
+    });
+  }
+
+  async adminRevokeServer(userId: string, serverId: string) {
+    const server = await this.servers.findById(serverId).exec();
+    if (!server?.productId) {
+      throw new NotFoundException('Server or its product ID not found');
+    }
+    return this.revokeServerPass(userId, server.productId);
+  }
 
   listPlans() {
     return {
@@ -103,6 +194,12 @@ export class BillingService {
       return { ok: false, reason: 'user_not_found' };
     }
 
+    // Purchase of a single paid server (its productId is set in the admin dashboard).
+    const serverProduct = await this.findServerByProduct(productId);
+    if (serverProduct) {
+      return this.handleServerPassEvent(user, type, event, productId);
+    }
+
     const premiumEvent = [
       'INITIAL_PURCHASE',
       'RENEWAL',
@@ -124,11 +221,50 @@ export class BillingService {
       return { ok: true, plan: 'premium' };
     }
 
-    if (expireEvent) {
+    // Only a premium product's expiry ends Premium (not some other product).
+    if (expireEvent && (isPremiumProduct(productId) || !productId)) {
       await this.revokePremium(user.id as string);
       return { ok: true, plan: 'free' };
     }
 
+    return { ok: true, ignored: true, type };
+  }
+
+  private async handleServerPassEvent(
+    user: UserDocument,
+    type: string,
+    event: Record<string, unknown>,
+    productId: string,
+  ) {
+    const t = type.toUpperCase();
+    const grant = [
+      'INITIAL_PURCHASE',
+      'RENEWAL',
+      'UNCANCELLATION',
+      'PRODUCT_CHANGE',
+      'NON_RENEWING_PURCHASE',
+    ].includes(t);
+    // CANCELLATION alone only turns off auto-renew; access ends at EXPIRATION.
+    // A refund arrives as CANCELLATION with cancel_reason CUSTOMER_SUPPORT.
+    const refunded =
+      t === 'CANCELLATION' &&
+      (typeof event.cancel_reason === 'string'
+        ? event.cancel_reason
+        : ''
+      ).toUpperCase() === 'CUSTOMER_SUPPORT';
+
+    if (grant) {
+      const ms = Number(event.expiration_at_ms);
+      await this.grantServerPass(user.id as string, productId, {
+        source: 'revenuecat',
+        expiresAt: Number.isFinite(ms) && ms > 0 ? new Date(ms) : null,
+      });
+      return { ok: true, serverPass: normalizeProductId(productId) };
+    }
+    if (t === 'EXPIRATION' || refunded) {
+      await this.revokeServerPass(user.id as string, productId);
+      return { ok: true, serverPassRemoved: normalizeProductId(productId) };
+    }
     return { ok: true, ignored: true, type };
   }
 
@@ -137,9 +273,7 @@ export class BillingService {
     const data = (body.data as { object?: Record<string, unknown> })?.object;
     const customerId = String(data?.customer ?? '');
     const email = String(
-      (data?.customer_email as string) ||
-        (data?.receipt_email as string) ||
-        '',
+      (data?.customer_email as string) || (data?.receipt_email as string) || '',
     );
 
     let user: UserDocument | null = null;
@@ -203,6 +337,12 @@ export class BillingService {
       maxDevices: user.maxDevices,
       subscriptionExpiresAt: user.subscriptionExpiresAt ?? null,
       subscriptionSource: user.subscriptionSource ?? 'none',
+      /** Paid servers this user has unlocked (by store productId). */
+      serverPasses: activePasses(user.serverPasses).map((p) => ({
+        productId: p.productId,
+        expiresAt: p.expiresAt ?? null,
+        source: p.source,
+      })),
       features: {
         ads: !premium,
         allLocations: premium,

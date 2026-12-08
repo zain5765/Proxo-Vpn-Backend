@@ -189,11 +189,14 @@ export class ServersService implements OnModuleInit {
     return rows.map((s) => this.toPublic(s));
   }
 
-  async smartPick(includePremium: boolean) {
+  async smartPick(
+    includePremium: boolean,
+    canUse: (s: ReturnType<ServersService['toPublic']>) => boolean = () => true,
+  ) {
     const list = await this.listPublic(includePremium);
     return (
       [...list]
-        .filter((s) => s.status === 'online')
+        .filter((s) => s.status === 'online' && canUse(s))
         .sort((a, b) => a.loadPercent - b.loadPercent)[0] ?? null
     );
   }
@@ -289,6 +292,9 @@ export class ServersService implements OnModuleInit {
   }
 
   async countActive() {
-    return this.servers.countDocuments({ active: true, status: { $ne: 'offline' } });
+    return this.servers.countDocuments({
+      active: true,
+      status: { $ne: 'offline' },
+    });
   }
 }

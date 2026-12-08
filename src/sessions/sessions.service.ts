@@ -8,6 +8,7 @@ import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { createHash, randomInt } from 'crypto';
 import { Model } from 'mongoose';
+import { canUseServer } from '../billing/server-access';
 import { NodeAgentClient } from '../nodes/node-agent.client';
 import { ServersService } from '../servers/servers.service';
 import { TelemetryService } from '../telemetry/telemetry.service';
@@ -34,6 +35,7 @@ export class SessionsService {
       await this.telemetry.track({
         type: 'connect_success',
         region: result.server.region,
+        serverId: result.server.id,
         durationMs: Date.now() - started,
         premium: user.plan === 'premium',
       });
@@ -41,6 +43,7 @@ export class SessionsService {
         await this.telemetry.track({
           type: 'multihop',
           region: result.server.region,
+          serverId: result.server.id,
           premium: true,
         });
       }
@@ -48,6 +51,7 @@ export class SessionsService {
         await this.telemetry.track({
           type: 'failover',
           region: result.server.region,
+          serverId: result.server.id,
           premium: user.plan === 'premium',
         });
       }
@@ -55,6 +59,7 @@ export class SessionsService {
     } catch (error) {
       await this.telemetry.track({
         type: 'connect_fail',
+        serverId: dto.serverId,
         durationMs: Date.now() - started,
         reason: error instanceof Error ? error.message : 'unknown',
         premium: user.plan === 'premium',
@@ -74,6 +79,8 @@ export class SessionsService {
       throw new ForbiddenException('Premium required for this server');
     }
 
+    this.assertServerAccess(user, server);
+
     if (dto.multiHop && user.plan !== 'premium') {
       throw new ForbiddenException('Multi-hop requires Premium');
     }
@@ -88,7 +95,7 @@ export class SessionsService {
     let provisioned = await this.tryProvision(server, dto.clientPublicKey);
 
     if (!provisioned.ok && dto.allowFailover !== false) {
-      const alternate = await this.pickFailover(server, user.plan === 'premium');
+      const alternate = await this.pickFailover(server, user);
       if (alternate) {
         server = alternate;
         provisioned = await this.tryProvision(server, dto.clientPublicKey);
@@ -195,6 +202,7 @@ export class SessionsService {
       if (exit.premiumOnly && user.plan !== 'premium') {
         throw new ForbiddenException('Premium required for exit server');
       }
+      this.assertServerAccess(user, exit);
       if ((exit.id as string) === (entry.id as string)) {
         throw new ForbiddenException('Exit server must differ from entry');
       }
@@ -204,7 +212,12 @@ export class SessionsService {
     const candidates = await this.servers.listPublic(true);
     const pick =
       candidates
-        .filter((s) => s.id !== (entry.id as string) && s.status === 'online')
+        .filter(
+          (s) =>
+            s.id !== (entry.id as string) &&
+            s.status === 'online' &&
+            canUseServer(user, s),
+        )
         .sort((a, b) => a.loadPercent - b.loadPercent)[0] ?? null;
     if (!pick) {
       throw new NotFoundException('No suitable exit server');
@@ -216,10 +229,28 @@ export class SessionsService {
     return exit;
   }
 
-  private async pickFailover(primary: ServerDocument, includePremium: boolean) {
-    const list = await this.servers.listPublic(includePremium);
+  /** Paid server (price > 0): needs Premium or a bought pass for its productId. */
+  private assertServerAccess(user: UserDocument, server: ServerDocument) {
+    if (canUseServer(user, server)) return;
+    throw new ForbiddenException({
+      statusCode: 403,
+      code: 'SERVER_PURCHASE_REQUIRED',
+      message: 'Purchase required for this server',
+      serverId: server.id as string,
+      productId: server.productId ?? null,
+      price: server.price ?? null,
+      currency: server.currency ?? 'USD',
+    });
+  }
+
+  private async pickFailover(primary: ServerDocument, user: UserDocument) {
+    const list = await this.servers.listPublic(user.plan === 'premium');
+    // Never fail over onto a paid server the user hasn't unlocked.
     const candidate = list.find(
-      (s) => s.id !== (primary.id as string) && s.status === 'online',
+      (s) =>
+        s.id !== (primary.id as string) &&
+        s.status === 'online' &&
+        canUseServer(user, s),
     );
     if (!candidate) return null;
     return this.servers.findActiveById(candidate.id);
@@ -231,7 +262,10 @@ export class SessionsService {
       this.config.get<string>('DEFAULT_AGENT_URL', 'http://127.0.0.1:4100');
 
     try {
-      const peer = await this.nodes.provisionPeer(agentBaseUrl, clientPublicKey);
+      const peer = await this.nodes.provisionPeer(
+        agentBaseUrl,
+        clientPublicKey,
+      );
       return { ok: true as const, address: peer.address };
     } catch (error) {
       if (this.config.get<string>('ALLOW_CONNECT_WITHOUT_AGENT') === 'true') {
@@ -240,8 +274,7 @@ export class SessionsService {
       }
       return {
         ok: false as const,
-        error:
-          error instanceof Error ? error.message : 'Provision failed',
+        error: error instanceof Error ? error.message : 'Provision failed',
       };
     }
   }
